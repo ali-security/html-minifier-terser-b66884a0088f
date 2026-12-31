@@ -57,10 +57,99 @@ var singleAttrIdentifier = /([^\s"'<>/=]+)/,
       var ncname = '[' + letter + '_][' + letter + digit + '\\.\\-_' + combiningChar + extender + ']*';
       return '((?:' + ncname + '\\:)?' + ncname + ')';
     })(),
-    startTagOpen = new RegExp('^<' + qnameCapture),
+    tagNameStart = new RegExp('^' + qnameCapture),
     startTagClose = /^\s*(\/?)>/,
-    endTag = new RegExp('^<\\/' + qnameCapture + '[^>]*>'),
-    doctype = /^<!DOCTYPE\s?[^>]+>/i;
+    doctype = /^<!DOCTYPE\s?[^<>]+>/i;
+
+// A `<` browsers read as the start of an end tag
+var RE_END_TAG_START = /^<\/[a-zA-Z]/;
+// …or of a tag, comment, or doctype
+var RE_MARKUP_START = /^<(?:\/?[a-zA-Z]|!)/;
+// What browsers read as a bogus comment, up to the next `>`: `<!` without a comment or doctype,
+// and an end tag without a letter for a name
+var RE_BOGUS_COMMENT = /^<!(?!--|\[|doctype)/i;
+var RE_BOGUS_END_TAG = /^<\/[^a-zA-Z]/;
+
+var RE_TAG_NAME_END = /[ \t\n\f\r/>]/,
+    RE_TAG_SPACE = /[ \t\n\f\r]/,
+    RE_TAG_SPACE_SLASH = /[ \t\n\f\r/]/,
+    RE_ATTR_NAME_END = /[ \t\n\f\r/>=]/,
+    RE_UNQUOTED_VALUE_END = /[ \t\n\f\r>]/;
+
+// A tag name ends at whitespace, a slash, or the closing bracket (or the end of the input, where
+// `charCodeAt` gives `NaN`), so `</scriptx>` and `<textarea@x>` name other elements
+function endsTagName(code) {
+  return code === 62 || code === 32 || code === 47 || code === 10 || code === 9 || code === 13 || code === 12 || isNaN(code);
+}
+
+// Find the `>` that ends an end tag for browsers, where only a quote right after a `=` opens a
+// value (`pos` is that of the `<`; -1 if nothing ends it)
+// https://html.spec.whatwg.org/multipage/parsing.html#before-attribute-name-state
+function findTagTextEnd(html, pos) {
+  var length = html.length;
+  function skip(pattern, matching) {
+    while (pos < length && pattern.test(html.charAt(pos)) === matching) {
+      pos++;
+    }
+  }
+  pos += 2;
+  skip(RE_TAG_NAME_END, false);
+  while (pos < length) {
+    skip(RE_TAG_SPACE_SLASH, true);
+    if (html.charAt(pos) === '>') {
+      return pos;
+    }
+    // A name may start with a `=`
+    pos++;
+    skip(RE_ATTR_NAME_END, false);
+    skip(RE_TAG_SPACE, true);
+    if (html.charAt(pos) !== '=') {
+      continue;
+    }
+    pos++;
+    skip(RE_TAG_SPACE, true);
+    var quote = html.charAt(pos);
+    if (quote === '"' || quote === '\'') {
+      var end = html.indexOf(quote, pos + 1);
+      if (end === -1) {
+        return -1;
+      }
+      pos = end + 1;
+    }
+    else {
+      skip(RE_UNQUOTED_VALUE_END, false);
+    }
+  }
+  return -1;
+}
+
+// The `>` that ends the end tag at `start` whose name ends at `nameEnd`, or -1 where none does:
+// Only a quoted attribute value can hold a `>` that doesn't end the tag
+function findEndTagClose(text, start, nameEnd) {
+  var close = text.indexOf('>', nameEnd);
+  for (var index = nameEnd; index < close; index++) {
+    var code = text.charCodeAt(index);
+    if (code === 34 || code === 39) {
+      return findTagTextEnd(text, start);
+    }
+  }
+  return close;
+}
+
+// What a raw text element holds and how far it reaches with its end tag (-1 where that end tag is
+// never closed), or `null` where no end tag of its own follows; the tag ends at the next bracket
+// outside its attribute values, and only where its name ends as in `endsTagName`
+function findRawTextEnd(text, tag) {
+  var nameEnd = tag.length + 2;
+  for (var candidate = text.indexOf('</'); candidate !== -1; candidate = text.indexOf('</', candidate + 2)) {
+    if (text.slice(candidate + 2, candidate + nameEnd).toLowerCase() !== tag || !endsTagName(text.charCodeAt(candidate + nameEnd))) {
+      continue;
+    }
+    var end = findEndTagClose(text, candidate, candidate + nameEnd);
+    return { content: text.slice(0, candidate), length: end === -1 ? -1 : end + 1 };
+  }
+  return null;
+}
 
 var IS_REGEX_CAPTURING_BROKEN = false;
 'x'.replace(/x(.)?/g, function(m, g) {
@@ -91,8 +180,6 @@ var fallback = makeMap('noembed,noframes,noscript');
 // Phrasing Content https://html.spec.whatwg.org/multipage/dom.html#phrasing-content
 var nonPhrasing = makeMap('address,article,aside,base,blockquote,body,caption,col,colgroup,dd,details,dialog,div,dl,dt,fieldset,figcaption,figure,footer,form,h1,h2,h3,h4,h5,h6,head,header,hgroup,hr,html,legend,li,menuitem,meta,ol,optgroup,option,param,rp,rt,source,style,summary,tbody,td,tfoot,th,thead,title,tr,track,ul');
 
-var reCache = {};
-
 function attrForHandler(handler) {
   var pattern = singleAttrIdentifier.source +
                 '(?:\\s*(' + joinSingleAttrAssigns(handler) + ')' +
@@ -122,6 +209,9 @@ function joinSingleAttrAssigns(handler) {
 
 function HTMLParser(html, handler) {
   var stack = [], lastTag;
+  // Where in `stack` the elements of each name stand, so that finding one takes no walk down it
+  // (which would take quadratic time on stray end tags in deeply nested elements)
+  var stackPositions = Object.create(null);
   var attribute = attrForHandler(handler);
   var last, prevTag, nextTag;
   var fullHtml = html, fullLength = html.length, pos = 0, lastPos = 0;
@@ -189,11 +279,17 @@ function HTMLParser(html, handler) {
         }
 
         // End tag:
-        var endTagMatch = html.match(endTag);
+        var endTagMatch = matchEndTag(html);
         if (endTagMatch) {
-          html = html.substring(endTagMatch[0].length);
-          endTagMatch[0].replace(endTag, parseEndTag);
-          prevTag = '/' + endTagMatch[1].toLowerCase();
+          html = html.substring(endTagMatch.text.length);
+          parseEndTag(endTagMatch.text, endTagMatch.name);
+          prevTag = '/' + endTagMatch.name.toLowerCase();
+          continue;
+        }
+        // An end tag that is never closed takes in all that follows to browsers
+        if (RE_END_TAG_START.test(html)) {
+          warnUnclosed(pos);
+          keepRest();
           continue;
         }
 
@@ -206,8 +302,42 @@ function HTMLParser(html, handler) {
           continue;
         }
 
-        // Treat `<` as text
         if (handler.continueOnParseError) {
+          // `<!` without a comment or doctype, and `</` without a letter, start a comment that
+          // ends at the next `>` to browsers
+          var bogusEnd = RE_BOGUS_COMMENT.test(html) || RE_BOGUS_END_TAG.test(html) ? html.indexOf('>') : -2;
+          if (bogusEnd !== -2) {
+            if (bogusEnd === -1) {
+              bogusEnd = html.length;
+            }
+            if (keepsRest(pos + bogusEnd + 1)) {
+              continue;
+            }
+            // Browsers drop `</>`
+            if (bogusEnd === 2 && html.charAt(1) === '/') {
+              reportParseError('Dropped end tag without a name');
+              if (handler.strayEnd) {
+                handler.strayEnd();
+              }
+            }
+            else {
+              reportParseError('Read `' + html.substring(0, 2) + '` without a comment, doctype, or end tag name as a comment');
+              if (handler.comment) {
+                handler.comment(html.substring(2, bogusEnd), false, html.substring(0, bogusEnd + 1));
+              }
+            }
+            html = html.substring(bogusEnd + 1);
+            prevTag = '';
+            continue;
+          }
+          // A tag, comment, or doctype that can't be read: Browsers may read it as markup that
+          // takes in what follows, so keep everything from there as written
+          if (RE_MARKUP_START.test(html)) {
+            reportParseError('Kept everything from here as written');
+            keepRest();
+            continue;
+          }
+          // Treat `<` as text
           textEnd = html.indexOf('<', 1);
         }
       }
@@ -232,9 +362,9 @@ function HTMLParser(html, handler) {
         nextTag = nextTagMatch.tagName;
       }
       else {
-        nextTagMatch = html.match(endTag);
+        nextTagMatch = matchEndTag(html);
         if (nextTagMatch) {
-          nextTag = '/' + nextTagMatch[1];
+          nextTag = '/' + nextTagMatch.name;
         }
         else {
           nextTag = '';
@@ -248,26 +378,33 @@ function HTMLParser(html, handler) {
     }
     else {
       var stackedTag = lastTag.toLowerCase();
-      var reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
-      var rawText = reStackedTag.exec(html);
+      var rawText = findRawTextEnd(html, stackedTag);
       // Without an end tag, the raw text runs to the end of the input
-      if (keepsRest(pos + (rawText ? rawText[1].length : html.length))) {
+      if (keepsRest(pos + (rawText ? rawText.content.length : html.length))) {
+        continue;
+      }
+      // An end tag that is never closed takes in all that follows to browsers, so the element
+      // isn't closed: Keep it as written
+      if (rawText && rawText.length === -1) {
+        warnUnclosed(pos + rawText.content.length);
+        keepRest();
         continue;
       }
 
-      html = html.replace(reStackedTag, function(all, text) {
+      if (rawText) {
+        var rawContent = rawText.content;
         if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
-          text = text
+          rawContent = rawContent
             .replace(/<!--([\s\S]*?)-->/g, '$1')
             .replace(/<!\[CDATA\[([\s\S]*?)]]>/g, '$1');
         }
 
         if (handler.chars) {
-          handler.chars(text);
+          handler.chars(rawContent);
         }
 
-        return '';
-      });
+        html = html.substring(rawText.length);
+      }
 
       parseEndTag('</' + stackedTag + '>', stackedTag);
     }
@@ -304,24 +441,69 @@ function HTMLParser(html, handler) {
       var position = getLineColumn(fallbackEnd);
       handler.warn('Kept everything from line ' + position.line + ', column ' + position.column + ' as written, as browsers end the `' + fallbackTag + '` element there');
     }
+    keepRest();
+    return true;
+  }
+
+  // Hand the rest of the input on as written
+  function keepRest() {
     if (handler.rest) {
       handler.rest(html);
     }
     html = '';
     // Without end tags for what is open
-    stack.length = 0;
+    truncateStack(0);
     lastTag = '';
-    return true;
+  }
+
+  function warnUnclosed(index) {
+    if (handler.warn) {
+      var position = getLineColumn(index);
+      handler.warn('Kept everything from line ' + position.line + ', column ' + position.column + ' as written, as the end tag there is never closed');
+    }
+  }
+
+  function reportParseError(message) {
+    if (handler.warn) {
+      var position = getLineColumn(pos);
+      handler.warn('Parse error at line ' + position.line + ', column ' + position.column + ': ' + message);
+    }
+  }
+
+  // Read a tag name up to where browsers end it (`nameStart` is the index after `<` or `</`)
+  function readTagName(input, nameStart) {
+    var start = tagNameStart.exec(input.slice(nameStart));
+    if (!start) {
+      return '';
+    }
+    var end = nameStart + start[1].length;
+    while (!endsTagName(input.charCodeAt(end))) {
+      end++;
+    }
+    return input.slice(nameStart, end);
+  }
+
+  // An end tag up to the `>` that ends it, also past one within a quoted value
+  function matchEndTag(input) {
+    if (input.charCodeAt(1) !== 47) {
+      return null;
+    }
+    var name = readTagName(input, 2);
+    if (!name) {
+      return null;
+    }
+    var close = findEndTagClose(input, 0, 2 + name.length);
+    return close === -1 ? null : { text: input.slice(0, close + 1), name: name };
   }
 
   function parseStartTag(input) {
-    var start = input.match(startTagOpen);
-    if (start) {
+    var tagName = input.charCodeAt(0) === 60 && readTagName(input, 1);
+    if (tagName) {
       var match = {
-        tagName: start[1],
+        tagName: tagName,
         attrs: []
       };
-      input = input.slice(start[0].length);
+      input = input.slice(1 + tagName.length);
       var end, attr;
       while (!(end = input.match(startTagClose)) && (attr = input.match(attribute))) {
         input = input.slice(attr[0].length);
@@ -360,7 +542,7 @@ function HTMLParser(html, handler) {
       }
       if (tagName === 'col' && findTag('colgroup') < 0) {
         lastTag = 'colgroup';
-        stack.push({ tag: lastTag, attrs: [] });
+        pushStack({ tag: lastTag, attrs: [] });
         if (handler.start) {
           handler.start(lastTag, [], false, '');
         }
@@ -436,7 +618,7 @@ function HTMLParser(html, handler) {
     });
 
     if (!unary) {
-      stack.push({ tag: tagName, attrs: attrs });
+      pushStack({ tag: tagName, attrs: attrs });
       lastTag = tagName;
       unarySlash = '';
     }
@@ -452,15 +634,23 @@ function HTMLParser(html, handler) {
     }
   }
 
-  function findTag(tagName) {
-    var pos;
-    var needle = tagName.toLowerCase();
-    for (pos = stack.length - 1; pos >= 0; pos--) {
-      if (stack[pos].tag.toLowerCase() === needle) {
-        break;
-      }
+  function pushStack(entry) {
+    var needle = entry.tag.toLowerCase();
+    (stackPositions[needle] || (stackPositions[needle] = [])).push(stack.length);
+    stack.push(entry);
+  }
+
+  function truncateStack(length) {
+    for (var i = stack.length - 1; i >= length; i--) {
+      stackPositions[stack[i].tag.toLowerCase()].pop();
     }
-    return pos;
+    stack.length = length;
+  }
+
+  // The position of the innermost open element of the name, or -1
+  function findTag(tagName) {
+    var positions = stackPositions[tagName.toLowerCase()];
+    return positions && positions.length ? positions[positions.length - 1] : -1;
   }
 
   function parseEndTag(tag, tagName) {
@@ -484,7 +674,7 @@ function HTMLParser(html, handler) {
       }
 
       // Remove the open elements from the stack
-      stack.length = pos;
+      truncateStack(pos);
       lastTag = pos && stack[pos - 1].tag;
     }
     else if (tagName.toLowerCase() === 'br') {
@@ -499,6 +689,10 @@ function HTMLParser(html, handler) {
       if (handler.end) {
         handler.end(tagName, []);
       }
+    }
+    // An end tag of no open element is dropped
+    else if (handler.strayEnd) {
+      handler.strayEnd();
     }
   }
 }
