@@ -1868,11 +1868,45 @@ function minify(value, options, partialMarkup) {
   var customFragments = options.ignoreCustomFragments.map(function(re) {
     return re.source;
   });
+  // The default fragments only match where their closing delimiter follows, so skip them when the
+  // input lacks it, and stop scanning after the last one: a lazy `[\s\S]*?` tried from every
+  // opening delimiter with no closing one after it takes quadratic time
+  var defaultEjsSource = '<%[\\s\\S]*?%>';
+  var defaultPhpSource = '<\\?[\\s\\S]*?\\?>';
+  customFragments = customFragments.filter(function(source) {
+    if (source === defaultEjsSource) {
+      return value.indexOf('<%') !== -1 && value.indexOf('%>') !== -1;
+    }
+    if (source === defaultPhpSource) {
+      return value.indexOf('<?') !== -1 && value.indexOf('?>') !== -1;
+    }
+    return true;
+  });
   if (customFragments.length) {
+    var scanEnd = value.length;
+    if (customFragments.every(function(source) {
+      return source === defaultEjsSource || source === defaultPhpSource;
+    })) {
+      var lastEnd = -1;
+      if (customFragments.indexOf(defaultEjsSource) !== -1) {
+        lastEnd = Math.max(lastEnd, value.lastIndexOf('%>'));
+      }
+      if (customFragments.indexOf(defaultPhpSource) !== -1) {
+        lastEnd = Math.max(lastEnd, value.lastIndexOf('?>'));
+      }
+      if (lastEnd !== -1) {
+        scanEnd = lastEnd + 2;
+        while (scanEnd < value.length && RE_SPACE_CHAR.test(value.charAt(scanEnd))) {
+          scanEnd++;
+        }
+      }
+    }
+    var prefixValue = scanEnd < value.length ? value.slice(0, scanEnd) : value;
+    var suffixValue = scanEnd < value.length ? value.slice(scanEnd) : '';
     // The whitespace before a fragment goes with it (see `replaceWithSpaceBefore`)
     var reCustomIgnore = new RegExp('(?:' + customFragments.join('|') + ')+\\s*', 'g');
     // temporarily replace custom ignored fragments with unique attributes
-    value = replaceWithSpaceBefore(value, reCustomIgnore, function(match) {
+    value = replaceWithSpaceBefore(prefixValue, reCustomIgnore, function(match) {
       if (!uidAttr) {
         uidAttr = uniqueId(value);
         // Placeholders, with the whitespace after them (and before them, see `replaceWithSpaceBefore`)
@@ -1929,7 +1963,7 @@ function minify(value, options, partialMarkup) {
       var rest = match.slice(leading.length);
       ignoredCustomMarkupChunks.push([match, leading, rest.slice(trimSpaceEnd(rest).length)]);
       return '\t' + token + '\t';
-    });
+    }) + suffixValue;
   }
 
   if (options.sortAttributes && typeof options.sortAttributes !== 'function' ||

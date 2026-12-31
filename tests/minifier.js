@@ -4628,6 +4628,90 @@ QUnit.test('Avoids ReDoS on long runs that a pattern matches in part', function(
   });
 });
 
+QUnit.test('linear-time processing on crafted inputs without ReDoS backtracking', function(assert) {
+  var maxDurationMs = 1000;
+
+  function expectFast(input, options, shouldThrow) {
+    var start = now();
+    var error = null;
+    try {
+      minify(input, options || {});
+    }
+    catch (err) {
+      error = err;
+    }
+    if (shouldThrow) {
+      assert.ok(error && /Parse Error/.test(error.message), 'Throws a parse error');
+    }
+    else {
+      assert.equal(error, null, 'Does not throw');
+    }
+    var duration = now() - start;
+    assert.ok(duration < maxDurationMs, 'Processed in ' + Math.round(duration) + 'ms');
+  }
+
+  // https://github.com/terser/html-minifier-terser/issues/252
+  // An unclosed `</script` and `</aaa…` are kept as written instead of throwing (see the tests
+  // for end tags that are never closed)
+  expectFast('<script>' + repeat('</script', 500), {}, false);
+  expectFast('<img srcset="a' + repeat(' ', 30000) + 'b">');
+  expectFast('<img srcset="a' + repeat(' ', 30000) + 'b">', { normalizeAttributeValues: false });
+  expectFast('<script type="a' + repeat(' ', 30000) + 'b"></script>');
+  expectFast('</' + repeat('a', 40000), {}, false);
+  expectFast('<p>a' + repeat(' ', 60000) + 'b</p>');
+  expectFast('<meta name="viewport" content="' + repeat('1', 60000) + '">');
+  expectFast('<meta name="viewport" content="a' + repeat(' ', 60000) + 'b">');
+  expectFast('<script><!--\na' + repeat('\n', 40000) + 'b</script>', { minifyJS: true });
+  expectFast(repeat('<b> ', 4000) + repeat(' </b>', 4000), { collapseWhitespace: true });
+  expectFast('<!--[if IE]>' + repeat(' ', 60000) + 'x-->', { processConditionalComments: true });
+
+  // Additional whitespace / regex backtracking cases
+  expectFast('<a href="a' + repeat(' ', 50000) + 'b">x</a>', { ignoreCustomFragments: [] });
+  expectFast('<div style="a' + repeat(' ', 40000) + 'b;"></div>', { ignoreCustomFragments: [] });
+  expectFast('<p>a' + repeat(' ', 15000) + '\n' + repeat(' ', 15000) + 'b</p>', {
+    collapseWhitespace: true,
+    preserveLineBreaks: true,
+    ignoreCustomFragments: []
+  });
+  expectFast('<p>' + repeat('\u00A0', 30000) + '</p>', {
+    collapseWhitespace: true,
+    ignoreCustomFragments: []
+  });
+  expectFast('<p>a' + repeat('\u00A0', 30000) + 'b<!-- c -->d</p>', {
+    collapseWhitespace: true,
+    removeComments: true,
+    ignoreCustomFragments: []
+  });
+  expectFast('<style>url(' + repeat(' ', 1500) + 'x</style>', {
+    minifyCSS: true,
+    minifyURLs: 'https://example.com/',
+    ignoreCustomFragments: []
+  });
+  expectFast('<p>a' + repeat(' ', 60000) + 'b<% a %></p>');
+  expectFast('<p>' + repeat('<%', 100000) + '</p>', {}, true);
+  expectFast('<link rel="stylesheet" media="screen' + repeat(' ', 40000) + 'x">', {
+    minifyCSS: true,
+    ignoreCustomFragments: []
+  });
+
+  ['<%', '<?'].forEach(function(open) {
+    assertLinearGrowth(assert, function(count) {
+      minify('<p>' + repeat(open, count) + '</p>');
+    }, 40000, 'Processing unclosed ' + open + ' custom fragments');
+    assertLinearGrowth(assert, function(count) {
+      minify('<p><% a %><? b ?>' + repeat(open, count) + '</p>');
+    }, 40000, 'Processing unclosed ' + open + ' custom fragments after closed ones');
+  });
+  assertLinearGrowth(assert, function(count) {
+    minify('<p>x</' + repeat('a:b', count));
+  }, 20000, 'Processing an unclosed end tag with many prefixes');
+  assert.equal(minify('</' + repeat('a', 40000)), '</' + repeat('a', 40000));
+  assert.equal(minify('<a:b>x</a:b>'), '<a:b>x</a:b>');
+  assert.equal(minify('<div>x</div >'), '<div>x</div>');
+  assert.equal(minify('<p> a <% b %>  c <? d ?> </p>', { collapseWhitespace: true }), '<p>a <% b %> c <? d ?> </p>');
+  assert.equal(minify('<p><% a %>\n<? b ?>  </p>'), '<p><% a %>\n<? b ?>  </p>');
+});
+
 QUnit.test('Processes whitespace and values as before without patterns that need a run to end somewhere', function(assert) {
   assert.equal(minify('<meta name="viewport" content="width=0100, initial-scale=1.50">'), '<meta name="viewport" content="width=0100,initial-scale=1.5">');
   assert.equal(minify('<script type="text/javascript ;  charset=utf-8"></script>'), '<script type="text/javascript;charset=utf-8"></script>');
