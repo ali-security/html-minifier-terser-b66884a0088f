@@ -12,6 +12,18 @@ function trimWhitespace(str) {
   return str && str.replace(/^[ \n\r\t\f]+/, '').replace(/[ \n\r\t\f]+$/, '');
 }
 
+var RE_WS_CHAR = /[ \n\r\t\f\xA0]/;
+
+// The whitespace a string ends in (walking back, as a pattern anchored at the end would try
+// each position of a run that doesn't end there)
+function trailingWhitespace(str) {
+  var end = str.length;
+  while (end && RE_WS_CHAR.test(str.charAt(end - 1))) {
+    end--;
+  }
+  return str.slice(end);
+}
+
 function collapseWhitespaceAll(str) {
   // Non-breaking space is specifically handled inside the replacer function here:
   return str && str.replace(/[ \n\r\t\f\xA0]+/g, function(spaces) {
@@ -474,11 +486,18 @@ function cleanConditionalComment(comment, options) {
 // A tag name ends at whitespace, a slash, or the closing bracket, so `</scriptx>` names a
 // different element and leaves the body running
 var RE_SCRIPT_END = /<\/script(?=[\s/>])/i;
-// The `<` of a `style` end tag in CSS, which only decoded escapes can have put there
-var RE_STYLE_END = /<(?=\/style[\s/>])/i;
+// The `<` of an end tag of `fallbackTags`, whose content is markup to the minifier but raw text to
+// browsers (`noscript` where scripting is enabled), which end the element at that tag even within
+// an attribute value
+var RE_FALLBACK_END = /<(?=\/(?:noscript|noframes|noembed)[\s/>])/gi;
+var fallbackTags = createMapFromString('noembed,noframes,noscript');
+// The `<` of an end tag in CSS that ends the `style` element, or a fallback element around it,
+// which only decoded escapes can have put there
+var RE_STYLE_END = /<(?=\/(?:style|noscript|noframes|noembed)[\s/>])/i;
 
-// Whether content would end the `script` or `style` element holding it, or,
-// by way of `<script` after an open `<!--`, keep a `script` element from ending at its end tag
+// Whether content would end the `script` or `style` element holding it (or, for `style`,
+// a fallback element like `noscript` around it), or, by way of `<script` after an open
+// `<!--`, keep a `script` element from ending at its end tag
 // https://html.spec.whatwg.org/multipage/scripting.html#restrictions-for-contents-of-script-elements
 function breaksRawText(content, tag) {
   if (tag !== 'script') {
@@ -502,13 +521,14 @@ function breaksRawText(content, tag) {
   return false;
 }
 
-function processScript(text, options, tag, currentAttrs) {
+// `insideFallback` says whether an element around it, like `noscript`, ends at its end tag here, too
+function processScript(text, options, tag, currentAttrs, insideFallback) {
   for (var i = 0, len = currentAttrs.length; i < len; i++) {
     if (currentAttrs[i].name.toLowerCase() === 'type' &&
         options.processScripts.indexOf(currentAttrs[i].value) > -1) {
       // Minifying may decode what the template escapes for the element around it
       var minified = minify(text, options);
-      return breaksRawText(minified, tag) ? text : minified;
+      return breaksRawText(minified, tag) || insideFallback && minified.search(RE_FALLBACK_END) !== -1 ? text : minified;
     }
   }
   return text;
@@ -661,6 +681,13 @@ function canTrimWhitespace(tag) {
   return !/^(?:pre|textarea)$/.test(tag);
 }
 
+// Decoding references or CSS and JavaScript escapes may have written the end tag of a `noscript`
+// element around this one. One in the source is escaped, too, as what is decoded after it, here or
+// in later attributes, would be markup.
+function escapeFallbackEnd(value) {
+  return typeof value === 'string' && value.indexOf('</') !== -1 ? value.replace(RE_FALLBACK_END, '&lt;') : value;
+}
+
 function normalizeAttr(attr, attrs, tag, options, markers, toSource) {
   var attrName = options.name(attr.name),
       attrValue = attr.value;
@@ -675,7 +702,7 @@ function normalizeAttr(attr, attrs, tag, options, markers, toSource) {
         return {
           attr: attr,
           name: attrName,
-          value: attrValue
+          value: escapeFallbackEnd(attrValue)
         };
       }
       options = Object.create(options);
@@ -708,6 +735,8 @@ function normalizeAttr(attr, attrs, tag, options, markers, toSource) {
   if (options.decodeEntities && attrValue) {
     attrValue = escapeReferences(attrValue);
   }
+
+  attrValue = escapeFallbackEnd(attrValue);
 
   return {
     attr: attr,
@@ -968,6 +997,8 @@ function createSortFns(value, options, uidIgnore, uidAttr) {
 }
 
 function minify(value, options, partialMarkup) {
+  // Whitespace at the end of the input, which stays where the end is kept as written
+  var inputEnd = trailingWhitespace(value);
   if (options.collapseWhitespace) {
     value = collapseWhitespace(value, options, true, true);
   }
@@ -987,6 +1018,12 @@ function minify(value, options, partialMarkup) {
       uidIgnore,
       uidAttr,
       uidPattern;
+  // How many elements are open whose end tag ends them wherever it stands (see `RE_FALLBACK_END`),
+  // in all and by name
+  var fallbackDepth = 0,
+      fallbackCounts = {};
+  // Whether the end of the input was kept as written, where whitespace may be content
+  var restKept = false;
 
   // temporarily replace ignored chunks with comments,
   // so that we don't have to worry what's there.
@@ -1197,6 +1234,12 @@ function minify(value, options, partialMarkup) {
         }
       }
 
+      var lowerTag = tag.toLowerCase();
+      if (!unary && fallbackTags(lowerTag)) {
+        fallbackDepth++;
+        fallbackCounts[lowerTag] = (fallbackCounts[lowerTag] || 0) + 1;
+      }
+
       var openTag = '<' + tag;
       var hasUnarySlash = unarySlash && options.keepClosingSlash;
 
@@ -1250,6 +1293,13 @@ function minify(value, options, partialMarkup) {
           tag === stackNoCollapseWhitespace[stackNoCollapseWhitespace.length - 1]) {
           stackNoCollapseWhitespace.pop();
         }
+      }
+
+      var lowerTag = tag.toLowerCase();
+      // An end tag may close none of them
+      if (fallbackDepth && fallbackTags(lowerTag) && fallbackCounts[lowerTag]) {
+        fallbackDepth--;
+        fallbackCounts[lowerTag]--;
       }
 
       var isElementEmpty = false;
@@ -1348,13 +1398,20 @@ function minify(value, options, partialMarkup) {
         }
       }
       if (options.processScripts && specialContentTags(currentTag)) {
-        text = processScript(text, options, currentTag, currentAttrs);
+        text = processScript(text, options, currentTag, currentAttrs, fallbackDepth > 0);
       }
       if (isExecutableScript(currentTag, currentAttrs)) {
-        text = options.minifyJS(text);
+        var minifiedJS = options.minifyJS(text);
+        // Minifying decodes escapes, which may write an end tag that ends a `noscript` element
+        if (!fallbackDepth || typeof minifiedJS !== 'string' || minifiedJS.search(RE_FALLBACK_END) === -1) {
+          text = minifiedJS;
+        }
       }
       if (isStyleSheet(currentTag, currentAttrs)) {
-        text = options.minifyCSS(text);
+        var minifiedCSS = options.minifyCSS(text);
+        if (!fallbackDepth || typeof minifiedCSS !== 'string' || minifiedCSS.search(RE_FALLBACK_END) === -1) {
+          text = minifiedCSS;
+        }
       }
       if (options.removeOptionalTags && text) {
         // <html> may be omitted if first thing inside is not comment
@@ -1394,7 +1451,9 @@ function minify(value, options, partialMarkup) {
       var prefix = nonStandard ? '<!' : '<!--';
       var suffix = nonStandard ? '>' : '-->';
       if (isConditionalComment(text)) {
-        text = prefix + cleanConditionalComment(text, options) + suffix;
+        var cleaned = cleanConditionalComment(text, options);
+        // Minifying its content may write an end tag that ends a `noscript` element around it
+        text = prefix + (fallbackDepth && cleaned.search(RE_FALLBACK_END) !== -1 ? text : cleaned) + suffix;
       }
       else if (options.removeComments) {
         if (isIgnoredComment(text, options)) {
@@ -1418,6 +1477,21 @@ function minify(value, options, partialMarkup) {
       buffer.push(options.useShortDoctype ? '<!doctype' +
         (options.removeTagWhitespace ? '' : ' ') + 'html>' :
         collapseWhitespaceAll(doctype));
+    },
+    // The rest of the input, kept as written where browsers read it in another place than the
+    // parser does
+    rest: function(text) {
+      restKept = true;
+      hasChars = true;
+      if (options.removeOptionalTags) {
+        // What precedes it stays
+        optionalStartTag = '';
+        optionalEndTag = '';
+      }
+      buffer.push(options.collapseWhitespace ? text.slice(0, text.length - trailingWhitespace(text).length) + inputEnd : text);
+    },
+    warn: function(message) {
+      options.log('Warning: ' + message);
     }
   });
 
@@ -1432,11 +1506,11 @@ function minify(value, options, partialMarkup) {
       removeEndTag();
     }
   }
-  if (options.collapseWhitespace) {
+  if (options.collapseWhitespace && !restKept) {
     squashTrailingWhitespace('br');
   }
 
-  return joinResultSegments(buffer, options, uidPattern ? function(str) {
+  return joinResultSegments(buffer, options, restKept, uidPattern ? function(str) {
     return str.replace(uidPattern, function(match, prefix, index, suffix) {
       var chunk = ignoredCustomMarkupChunks[+index][0];
       if (options.collapseWhitespace) {
@@ -1460,7 +1534,8 @@ function minify(value, options, partialMarkup) {
   } : identity);
 }
 
-function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
+// `keepsEnd` says whether whitespace at the end stays
+function joinResultSegments(results, options, keepsEnd, restoreCustom, restoreIgnore) {
   var str;
   var maxLineLength = options.maxLineLength;
   if (maxLineLength) {
@@ -1492,7 +1567,14 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
   else {
     str = restoreIgnore(restoreCustom(results.join('')));
   }
-  return options.collapseWhitespace ? collapseWhitespace(str, options, true, true) : str;
+  if (!options.collapseWhitespace) {
+    return str;
+  }
+  if (keepsEnd) {
+    var end = trailingWhitespace(str);
+    return collapseWhitespace(str.slice(0, str.length - end.length), options, true, false) + end;
+  }
+  return collapseWhitespace(str, options, true, true);
 }
 
 exports.minify = function(value, options) {

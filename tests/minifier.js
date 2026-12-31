@@ -2978,6 +2978,128 @@ QUnit.test('noscript', function(assert) {
     '<noscript><a href="#">External Link</a></noscript>');
 });
 
+QUnit.test('decoded end tags kept from ending noscript, noframes and noembed elements', function(assert) {
+  var code = 'img src=x onerror=alert(1)';
+  ['noscript', 'noframes', 'noembed'].forEach(function(tag) {
+    var payload = '&lt;/' + tag + '&gt;&lt;' + code + '&gt;';
+    var css = '\\3c/' + tag + '\\3e\\3c' + code + '\\3e';
+    var js = '\\x3c/' + tag + '>\\x3c' + code + '>';
+
+    [
+      ['<img alt="' + payload + '">', '<img alt="&lt;/' + tag + '><' + code + '>">', { decodeEntities: true }],
+      // Text keeps every `<` escaped
+      ['<textarea>' + payload + '</textarea>', '<textarea>&lt;/' + tag + '>&lt;' + code + '></textarea>', { decodeEntities: true }],
+      ['<title>' + payload + '</title>', '<title>&lt;/' + tag + '>&lt;' + code + '></title>', { decodeEntities: true }],
+      // `srcdoc` is not minified, so it stays as written
+      ['<iframe srcdoc="<p title=\'' + payload + '\'> x</p>"></iframe>', '<iframe srcdoc="<p title=\'' + payload + '\'> x</p>"></iframe>', { collapseWhitespace: true }],
+      // clean-css keeps CSS escapes as written
+      ['<p style=\'content:"' + css + '"\'>x</p>', '<p style=\'content:"' + css + '"\'>x</p>', { minifyCSS: true }],
+      ['<style>a{content:"' + css + '"}</style>', '<style>a{content:"' + css + '"}</style>', { minifyCSS: true }],
+      ['<svg><style>a{content:"' + css + '"}</style></svg>', '<svg><style>a{content:"' + css + '"}</style></svg>', { minifyCSS: true }],
+      ['<a onclick=\'a("' + js + '")\'>x</a>', '<a onclick=\'a("&lt;/' + tag + '><' + code + '>")\'>x</a>', { minifyJS: true }],
+      // Scripts have no escape that is safe anywhere, so they stay as written
+      ['<script>a( "' + js + '" )</script>', '<script>a( "' + js + '" )</script>', { minifyJS: true }]
+    ].forEach(function(test) {
+      assert.equal(minify('<' + tag + '>' + test[0] + '</' + tag + '>', test[2]), '<' + tag + '>' + test[1] + '</' + tag + '>');
+    });
+  });
+
+  // An end tag that closes none of them changes nothing (with no partial markup, the stray end tag
+  // goes, and the element is closed at the end)
+  assert.equal(minify('<noframes></noscript><script>a( "\\x3c/noframes>" )</script>', { minifyJS: true }), '<noframes><script>a( "\\x3c/noframes>" )</script></noframes>');
+
+  // Templates are minified apart from the element around them
+  var template = '<style type="text/x-t"><script>a( "\\x3c/noscript>" )</script></style>';
+  var optionsTemplate = { minifyJS: true, processScripts: ['text/x-t'] };
+  assert.equal(minify('<noscript>' + template + '</noscript>', optionsTemplate), '<noscript>' + template + '</noscript>');
+  // A `script` template can't hold a whole `script` element, but what a custom minifier writes
+  template = '<script type="text/x-t"><style>a{}</style></script>';
+  optionsTemplate = {
+    minifyCSS: function() {
+      return 'a{content:"</noscript><img src=x onerror=alert(1)>"}';
+    },
+    processScripts: ['text/x-t']
+  };
+  assert.equal(minify('<noscript>' + template + '</noscript>', optionsTemplate), '<noscript>' + template + '</noscript>');
+  assert.equal(minify(template, optionsTemplate), '<script type="text/x-t"><style>a{content:"</noscript><img src=x onerror=alert(1)>"}</style></script>');
+
+  // Elsewhere, scripts are minified all the same
+  assert.equal(minify('<noscript>x</noscript><script>a( "<\\/noscript>" )</script>', { minifyJS: true }), '<noscript>x</noscript><script>a("</noscript>")</script>');
+
+  // An end tag in the source doesn't let decoded markup through, there or in later attributes
+  [
+    ['<a title="</noscript>&lt;/noframes><b>">x</a>', '<a title="&lt;/noscript>&lt;/noframes><b>">x</a>'],
+    ['<a title="</noframes>&lt;b>">x</a>', '<a title="&lt;/noframes><b>">x</a>'],
+    ['<a title="</noframes>" rel="&lt;b>">x</a>', '<a title="&lt;/noframes>" rel="<b>">x</a>']
+  ].forEach(function(test) {
+    assert.equal(minify('<noframes>' + test[0] + '</noframes>', { decodeEntities: true }), '<noframes>' + test[1] + '</noframes>');
+  });
+
+  // Conditional comments are minified apart from the element around them, too
+  var conditional = '<!--[if IE]><script>a("\\x3c/noscript>\\x3cimg src=x onerror=alert(1)>")</script><![endif]-->';
+  var optionsConditional = { minifyJS: true, processConditionalComments: true };
+  assert.equal(minify('<noscript>' + conditional + '</noscript>', optionsConditional), '<noscript>' + conditional + '</noscript>');
+  assert.equal(minify(conditional, optionsConditional), '<!--[if IE]><script>a("</noscript><img src=x onerror=alert(1)>")</script><![endif]-->');
+});
+
+QUnit.test('everything kept as written from where browsers end a noscript, noframes or noembed element early', function(assert) {
+  function extend(options, extra) {
+    var result = {};
+    [options, extra].forEach(function(source) {
+      for (var key in source) {
+        result[key] = source[key];
+      }
+    });
+    return result;
+  }
+  var options = { collapseWhitespace: true, decodeEntities: true, minifyCSS: true, removeComments: true };
+  var payload = '<svg><style>/*</noscript>*/</style><title>&lt;img src=x onerror=alert(1)></title></svg></noscript>  <p>x</p>';
+
+  ['<style>/* </noscript> */</style>', '<script>"</noscript>"</script>', '<!-- </noscript> -->', '<iframe>'].forEach(function(nested) {
+    assert.equal(minify('<p>a  b</p>  <noscript>' + nested + payload, options), '<p>a b</p><noscript>' + nested + payload);
+  });
+  // `textarea` content is markup to the parser, so the end tag ends the element there for both
+  assert.equal(
+    minify('<p>a  b</p>  <noscript><textarea></noscript></textarea>' + payload, options),
+    '<p>a b</p><noscript><textarea></textarea></noscript><svg><style></style><title>&lt;img src=x onerror=alert(1)></title></svg><p>x</p>'
+  );
+
+  // Whitespace at the end may be content
+  var open = '<noscript><!--</noscript>--><textarea>x  \n ';
+  [{}, { preserveLineBreaks: true }, { conservativeCollapse: true }].forEach(function(extra) {
+    assert.equal(minify(open, extend(options, extra)), open);
+  });
+
+  // The same goes for the other two, and is reported
+  ['noframes', 'noembed'].forEach(function(tag) {
+    var messages = [];
+    var input = '<' + tag + '>\n<style>/* </' + tag + '> */</style>  <b>x</b></' + tag + '>';
+    assert.equal(minify(input, extend(options, { log: function(message) { messages.push(message); } })), input.replace('\n', ''));
+    assert.equal(messages[0], 'Warning: Kept everything from line 2, column 11 as written, as browsers end the `' + tag + '` element there');
+  });
+
+  // End tags of other elements, and those outside, change nothing (clean-css drops unknown
+  // properties, so the style sheet sets a known one)
+  assert.equal(
+    minify('<style>/* </noscript> */</style><noscript><style>/* </noframes> */ a { color: red }</style>  <!-- x --></noscript>  <b>x</b>', options),
+    '<style></style><noscript><style>a{color:red}</style></noscript><b>x</b>'
+  );
+
+  // A removed comment, or an end tag within a tag, leaves a later end tag to end the element
+  var removed = '<noscript><!-- </noscript> --><p title="</noscript><img src=x onerror=alert(1)>">x</p></noscript>';
+  assert.equal(minify(removed, { removeComments: true }), removed);
+  assert.equal(
+    minify('<noscript><p title="</noscript>"></p><!-- </noscript> --><script>"</noscript><img src=x onerror=alert(1)>"</script></noscript>', { removeComments: true }),
+    '<noscript><p title="&lt;/noscript>"></p><!-- </noscript> --><script>"</noscript><img src=x onerror=alert(1)>"</script></noscript>'
+  );
+
+  // Browsers ignore the slash of `<noscript/>`, and read what follows as its content
+  assert.equal(
+    minify('<noscript/><!-- </noscript> --><script>"</noscript><img src=x onerror=alert(1)>"</script></noscript>', { removeComments: true }),
+    '<noscript><!-- </noscript> --><script>"</noscript><img src=x onerror=alert(1)>"</script></noscript>'
+  );
+});
+
 QUnit.test('max line length', function(assert) {
   var input;
   var options = { maxLineLength: 25 };
