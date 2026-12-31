@@ -2290,7 +2290,11 @@ QUnit.test('event minification', function(assert) {
   output = '<div onclick="alert(a+ <?= b ?>)"></div>';
   assert.equal(minify(input, { minifyJS: true }), output);
 
+  // Terser would requote the string the fragment sits in
   input = '<div onclick="alert(a + \'<?= b ?>\')"></div>';
+  assert.equal(minify(input, { minifyJS: true }), input);
+
+  input = '<div onclick=\'alert(a + "<?= b ?>")\'></div>';
   output = '<div onclick=\'alert(a+"<?= b ?>")\'></div>';
   assert.equal(minify(input, { minifyJS: true }), output);
 
@@ -3973,9 +3977,10 @@ function assertLinearGrowth(assert, run, count, label) {
   assert.ok(false, label + ' takes more than linear time');
 }
 
-// The start tags browsers read from markup, as lowercase names with the names of their attributes,
-// following the tokenizer: Comments, bogus comments, attribute values, and the content of raw text
-// elements yield none, and a tag that is never closed is dropped with all that follows
+// The start tags browsers read from markup, as lowercase names with the names of their attributes
+// (and, under `values`, their values as written), following the tokenizer: Comments, bogus
+// comments, attribute values, and the content of raw text elements yield none, and a tag that is
+// never closed is dropped with all that follows
 // https://html.spec.whatwg.org/multipage/parsing.html#tokenization
 function readStartTags(html) {
   var tags = [];
@@ -4013,6 +4018,7 @@ function readStartTags(html) {
     }
     var name = html.slice(nameStart, index).toLowerCase();
     var attrs = [];
+    var values = [];
     var close = -1;
     while (index < html.length) {
       while (/[\t\n\f\r /]/.test(html.charAt(index))) {
@@ -4031,6 +4037,7 @@ function readStartTags(html) {
         index++;
       }
       attrs.push(html.slice(attrStart, index).toLowerCase());
+      values.push(null);
       while (/[\t\n\f\r ]/.test(html.charAt(index))) {
         index++;
       }
@@ -4048,12 +4055,15 @@ function readStartTags(html) {
           index = html.length;
           break;
         }
+        values[values.length - 1] = html.slice(index + 1, valueEnd);
         index = valueEnd + 1;
       }
       else {
+        var valueStart = index;
         while (index < html.length && !/[\t\n\f\r >]/.test(html.charAt(index))) {
           index++;
         }
+        values[values.length - 1] = html.slice(valueStart, index);
       }
     }
     if (close === -1) {
@@ -4061,7 +4071,7 @@ function readStartTags(html) {
     }
     pos = close + 1;
     if (!isEnd) {
-      tags.push({ name: name, attrs: attrs });
+      tags.push({ name: name, attrs: attrs, values: values });
       if (rawText.test(name)) {
         var reEnd = new RegExp('</' + name + '[\\t\\n\\f\\r />]', 'ig');
         reEnd.lastIndex = pos;
@@ -4501,4 +4511,230 @@ QUnit.test('Trims whitespace before nested inline end tags in linear time', func
   assertLinearGrowth(assert, function(count) {
     minify(repeat('<b>a</b>', count), { collapseWhitespace: true });
   }, 32000, 'Minifying inline elements');
+});
+
+// Template and ignore markers in untrusted text
+
+var untrustedPayload = '<img src=x onerror=alert(1)>';
+
+// Character references in an attribute value, as far as these tests write them
+function decodeValue(value) {
+  var named = { amp: '&', apos: '\'', gt: '>', lt: '<', quot: '"' };
+  return value.replace(/&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|(amp|apos|gt|lt|quot));?/g, function(match, dec, hex, name) {
+    return name ? named[name] : String.fromCharCode(dec ? parseInt(dec, 10) : parseInt(hex, 16));
+  });
+}
+
+// The `onerror` attributes browsers read from markup, those in documents of `srcdoc` attributes
+// included (of attributes of the same name, browsers keep the first)
+function countHandlers(html) {
+  var count = 0;
+  readStartTags(html).forEach(function(tag) {
+    var seen = Object.create(null);
+    tag.attrs.forEach(function(name, index) {
+      if (seen[name]) {
+        return;
+      }
+      seen[name] = true;
+      if (name === 'onerror') {
+        count++;
+      }
+      else if (name === 'srcdoc') {
+        count += countHandlers(decodeValue(tag.values[index] || ''));
+      }
+    });
+  });
+  return count;
+}
+
+var inertOptions = { collapseWhitespace: true, decodeEntities: true, minifyCSS: true, minifyJS: true, processScripts: ['text/html'], removeAttributeQuotes: true, removeComments: true, sortAttributes: true };
+var inertOptionSets = [{}, { continueOnParseError: true }, { decodeEntities: true }, { quoteCharacter: '\'' }, { removeAttributeQuotes: true }, { removeTagWhitespace: true }, { minifySVG: true }, inertOptions];
+var inertPairs = [['<%', '%>'], ['<? ', '?>'], ['<!-- htmlmin:ignore -->', '<!-- htmlmin:ignore -->']];
+
+// Asserts that markup with each kind of template or ignore markers, which untrusted text holds
+// and which pair up across what browsers read apart, gets no event handler from minifying
+function assertInert(assert, build, optionSets) {
+  inertPairs.forEach(function(pair) {
+    var input = build(pair[0], pair[1]);
+    assert.strictEqual(countHandlers(input), 0, 'Not inert to begin with: ' + input);
+    (optionSets || inertOptionSets).forEach(function(options) {
+      var output = minify(input, options);
+      assert.strictEqual(countHandlers(output), 0, JSON.stringify(options) + ': ' + output);
+    });
+  });
+}
+
+QUnit.test('Keeps text inert whose markers pair up across elements', function(assert) {
+  assertInert(assert, function(open, close) {
+    return '<!DOCTYPE html><meta name="description" content="hi ' + open + '"><script>user={"bio":"' + close + '\\" a=\'' + open + '"}</script>' +
+      '<img src="/p.jpg" alt="' + close + '\' a=\'' + open + '"><script type="application/ld+json">{"name":"' + close + '\' b=\'\\">' + untrustedPayload + '\'>"}</script>';
+  });
+});
+
+QUnit.test('Keeps text inert whose markers pair up within a tag', function(assert) {
+  assertInert(assert, function(open, close) {
+    return '<p title="' + open + '" lang=\'' + close + '" title="\' class="\' ' + close + untrustedPayload + '">a</p>';
+  });
+});
+
+QUnit.test('Keeps text inert whose markers pair up within a value', function(assert) {
+  assertInert(assert, function(open, close) {
+    return '<p title="' + open + ' \'>' + untrustedPayload + ' ' + close + '">a</p>';
+  });
+  assertInert(assert, function(open, close) {
+    return '<p title="' + open + ' \'>' + untrustedPayload + ' ' + close + '&quot;">a</p>';
+  });
+});
+
+QUnit.test('Keeps text inert whose markers pair up within an unquoted value', function(assert) {
+  assertInert(assert, function(open, close) {
+    return '<p title=' + open + '"onerror=alert(1)' + close + '>a</p>';
+  });
+  assertInert(assert, function(open, close) {
+    return '<p title=' + open + '"\'onerror=alert(1)' + close + ' class=b>a</p>';
+  });
+  assertInert(assert, function(open, close) {
+    return '<p title=' + open + '\'"onerror=alert(1)\'' + close + '>a</p>';
+  });
+});
+
+QUnit.test('Keeps text inert whose markers pair up after what already is kept as written', function(assert) {
+  var marker = '<!-- htmlmin:ignore -->';
+  var input = '<div ' + marker + 'class="a"' + marker + '>a</div><p title=' + marker + '\'"onerror=alert(1)\'onerror=alert(1) ' + marker + '>b</p>';
+  assert.strictEqual(countHandlers(input), 0);
+  var output = minify(input, { continueOnParseError: true });
+  assert.strictEqual(countHandlers(output), 0, output);
+});
+
+QUnit.test('Keeps text inert whose markers pair up within SVG', function(assert) {
+  assertInert(assert, function(open, close) {
+    return '<svg><path class=\'' + open + ' "onerror=alert(1) ' + close + '\' d="M0 0"/></svg>';
+  });
+  assertInert(assert, function(open, close) {
+    return '<svg><path class=' + open + '"onerror=alert(1)' + close + ' d="M0 0"/></svg>';
+  });
+});
+
+QUnit.test('Keeps text inert whose markers pair up across the end of raw text and comments', function(assert) {
+  assertInert(assert, function(open, close) {
+    return '<script>a="' + open + '"</script><p title="' + close + '</script>' + untrustedPayload + '">a</p>';
+  });
+  assertInert(assert, function(open, close) {
+    return '<style>a{content:"' + open + '"}</style><p title="' + close + '</style>' + untrustedPayload + '">a</p>';
+  });
+  assertInert(assert, function(open, close) {
+    return '<!-- ' + open + ' --><p title="' + close + '-->' + untrustedPayload + '">a</p>';
+  });
+});
+
+QUnit.test('Keeps text inert whose markers pair up in nested documents', function(assert) {
+  function inner(open, close) {
+    return '<p title=\'' + open + '\' class=\'b\' title=\'' + close + '\' title=\'>' + untrustedPayload + '\'>a</p>' +
+      '<p title=\'' + open + '\'>a</p><p title=\'' + close + '\' a=\'>' + untrustedPayload + '\'>a</p>';
+  }
+  assertInert(assert, function(open, close) {
+    return '<iframe srcdoc="' + inner(open, close) + '"></iframe>';
+  });
+  assertInert(assert, function(open, close) {
+    return '<script type="text/html">' + inner(open, close) + '</script>';
+  });
+});
+
+QUnit.test('Keeps everything as written from where browsers read the markup differently, reporting it', function(assert) {
+  var messages = [];
+  var input = '<p  class="a">a</p><p  title="<%">b</p><p  title="%>">c</p>';
+  assert.strictEqual(minify(input, {
+    log: function(message) {
+      messages.push(message);
+    }
+  }), '<p class="a">a</p><p  title="<%">b</p><p  title="%>">c</p>');
+  assert.ok(messages.some(function(message) {
+    return /line 1, column 20 as written/.test(message);
+  }), messages.join('\n'));
+});
+
+QUnit.test('Minifies around template code that holds the quotes of its value', function(assert) {
+  var options = { collapseWhitespace: true, removeAttributeQuotes: true };
+  assert.strictEqual(
+    minify('<ul> <li  class="a"> <a  href="<%= url("a") %>"  class="b">a</a> </li> </ul> <p  class="c">b</p>', options),
+    '<ul><li class=a><a  href="<%= url("a") %>"  class="b">a</a></li></ul><p class=c>b</p>'
+  );
+  assert.strictEqual(
+    minify('<a href="<?= $a["b"]->c ?>">a</a> <p  class="c">b</p>', options),
+    '<a href="<?= $a["b"]->c ?>">a</a><p class=c>b</p>'
+  );
+  assert.strictEqual(minify('<a  title="<%= t(\'a\') %>"  class="b">a</a>', options), '<a title="<%= t(\'a\') %>" class=b>a</a>');
+});
+
+QUnit.test('Keeps SVG tags as written whose template code holds the quotes of its value', function(assert) {
+  var ignore = '<!-- htmlmin:ignore -->';
+  var path = '<path class="<%= url("a") %>" d="M0 0"/>';
+  assert.strictEqual(minify('<svg>' + path + '</svg>', { minifySVG: true }), '<svg>' + path + '</svg>');
+  // Other attributes still get back what `htmlmin:ignore` preserves
+  assert.strictEqual(minify('<svg><g id="' + ignore + 'a' + ignore + '"/>' + path + '</svg>', { minifySVG: true }), '<svg><g id="a"/>' + path + '</svg>');
+  // No slash is added that would become part of an unquoted value
+  var html = '<svg><foreignObject><img alt="<%= t("a") %>" class=b></foreignObject></svg>';
+  assert.strictEqual(minify(html, { minifySVG: true }), html);
+});
+
+QUnit.test('Restores `htmlmin:ignore` blocks in SVG that is never closed', function(assert) {
+  var ignore = '<!-- htmlmin:ignore -->';
+  var rest = '<path class="<%"/><path class="%>"/></svg>';
+  assert.strictEqual(minify('<svg><g id="' + ignore + 'a' + ignore + '"/>' + rest, { minifySVG: true }), '<svg><g id="a"/>' + rest);
+  // Without a `partialMarkup` option, leaving out end tags that aren't written takes `includeAutoGeneratedTags`
+  assert.strictEqual(minify('<svg><g id="' + ignore + 'a' + ignore + '"/>', { minifySVG: true, includeAutoGeneratedTags: false }), '<svg><g id="a"/>');
+});
+
+QUnit.test('Keeps template code as written in SVG scripts that hold encoded markup', function(assert) {
+  var input = '<svg><script type="text/html">&lt;p  class="a"><%= x %></script></svg>';
+  assert.strictEqual(minify(input, { processScripts: ['text/html'] }), input);
+});
+
+QUnit.test('Keeps the slash of tags kept as written', function(assert) {
+  ['<div class="<%= t("a") %>" />a</div>', '<br class="<%= t("a") %>" />'].forEach(function(input) {
+    assert.strictEqual(minify(input), input);
+  });
+});
+
+QUnit.test('Keeps `srcdoc` attributes as written that hold template code', function(assert) {
+  // `srcdoc` documents aren't minified here, so there is nothing to report
+  var input = '<iframe srcdoc="<p  class=\'a\'>b</p><%= x %>"></iframe>';
+  assert.strictEqual(minify(input, { collapseWhitespace: true }), input);
+});
+
+QUnit.test('Keeps template code protected in scripts and style sheets that `processScripts` does not cover', function(assert) {
+  var options = { minifyCSS: true, minifyJS: true, processScripts: ['text/html'] };
+  ['<script>var a=\'<%= x %>\';</script>', '<style>a{content:\'<%= x %>\'}</style>'].forEach(function(input) {
+    assert.strictEqual(minify(input, options), input);
+  });
+});
+
+QUnit.test('Keeps text inert whose markers pair up across the end of text content', function(assert) {
+  // The parser reads the content of these as markup, browsers as text
+  ['title', 'textarea', 'noscript', 'iframe', 'xmp', 'noembed', 'noframes'].forEach(function(tag) {
+    assertInert(assert, function(open, close) {
+      return '<' + tag + '>' + open + '</' + tag + '><p title="' + close + '</' + tag + '>' + untrustedPayload + '">a</p>';
+    });
+  });
+});
+
+QUnit.test('Keeps text inert whose markers pair up across the end of bogus comments', function(assert) {
+  // Browsers end these at the first `>`
+  assertInert(assert, function(open, close) {
+    return '<![if ' + open + ']>' + close + '<p title="]>' + untrustedPayload + '">a</p>';
+  });
+  assertInert(assert, function(open, close) {
+    return '<!x ' + open + '>' + close + '<p title=">' + untrustedPayload + '">a</p>';
+  }, [{ continueOnParseError: true }, { continueOnParseError: true, removeComments: true }]);
+});
+
+QUnit.test('Keeps template code in the kind of JavaScript string it is written for', function(assert) {
+  var options = { minifyJS: true };
+  // Where it stays in its kind of string, the script is minified
+  assert.strictEqual(minify('<script>var a = "<%= x %>";</script>', options), '<script>var a="<%= x %>"</script>');
+  assert.strictEqual(minify('<script>var a = /<%= x %>/;</script>', options), '<script>var a=/<%= x %>/</script>');
+  // Template code that would end up in another kind of string, or out of one, isn't
+  ['<script>var a = \'<%= x %>\', b = \'c\';</script>', '<script>var a = \'<%= x %>\' + "<%= y %>";</script>'].forEach(function(input) {
+    assert.strictEqual(minify(input, options), input);
+  });
 });

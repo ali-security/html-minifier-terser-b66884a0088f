@@ -642,13 +642,16 @@ function breaksRawText(content, tag) {
   return false;
 }
 
-// `insideFallback` says whether an element around it, like `noscript`, ends at its end tag here, too
-function processScript(text, options, tag, currentAttrs, insideFallback) {
+// `insideFallback` says whether an element around it, like `noscript`, ends at its end tag here, too;
+// `toSource` puts back what placeholders stand for
+function processScript(text, options, tag, currentAttrs, insideFallback, toSource) {
   for (var i = 0, len = currentAttrs.length; i < len; i++) {
     if (currentAttrs[i].name.toLowerCase() === 'type' &&
         options.processScripts.indexOf(currentAttrs[i].value) > -1) {
-      // Minifying may decode what the template escapes for the element around it
-      var minified = minify(text, options);
+      // Minifying may decode what the template escapes for the element around it; placeholders
+      // are put back, as what the markup holds is read with its own (with options of its own,
+      // as minifying template code wraps the minifiers)
+      var minified = minify(toSource ? toSource(text) : text, Object.create(options));
       return breaksRawText(minified, tag) || insideFallback && minified.search(RE_FALLBACK_END) !== -1 ? text : minified;
     }
   }
@@ -866,7 +869,8 @@ function normalizeAttr(attr, attrs, tag, options, markers, toSource) {
   };
 }
 
-function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
+// `toSource` puts back what placeholders stand for
+function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, toSource) {
   var attrName = normalized.name,
       attrValue = normalized.value,
       attr = normalized.attr,
@@ -884,6 +888,13 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
       }
       else {
         attrQuote = options.quoteCharacter === '\'' ? '\'' : '"';
+      }
+      // What a placeholder stands for isn't escaped, so it can't move into quotes it holds
+      if (attr.quote && attrQuote !== attr.quote && toSource) {
+        var source = toSource(attrValue);
+        if (source !== attrValue && source.indexOf(attrQuote) !== -1) {
+          attrQuote = attr.quote;
+        }
       }
       if (attrQuote === '"') {
         attrValue = attrValue.replace(/"/g, '&#34;');
@@ -1090,6 +1101,62 @@ function uniqueId(value) {
   return id;
 }
 
+// What each custom fragment placeholder (as the global `placeholder` matches them) in JavaScript
+// reads as, in order: text of a string (by its quote), of a template literal or of a regular
+// expression, or code; `null` where the code can't be tokenized
+function readPlacements(code, placeholder) {
+  var spans = [];
+  try {
+    var nextToken = Terser._tokenizer(code, '', true, true);
+    for (var token = nextToken(); token.type !== 'eof'; token = nextToken()) {
+      var context = token.type === 'string' ? token.quote : token.type === 'regexp' ? '/' : /^template/.test(token.type) ? '`' : '';
+      if (context) {
+        spans.push({ start: token.pos, end: token.endpos, context: context });
+      }
+    }
+  }
+  catch (err) {
+    return null;
+  }
+  var placements = [];
+  var index = 0;
+  placeholder.lastIndex = 0;
+  for (var match = placeholder.exec(code); match; match = placeholder.exec(code)) {
+    while (index < spans.length && spans[index].end <= match.index) {
+      index++;
+    }
+    var span = spans[index];
+    placements.push({ text: match[0], index: match.index, context: span && span.start <= match.index ? span.context : 'code' });
+  }
+  return placements;
+}
+
+// Whether every placeholder minified JavaScript holds reads as it did in the source, in its
+// order, and only once: Template code written for one kind of string, or for code, may break out
+// of another (as a value escaped for single quotes, now in double quotes), and code written
+// twice runs twice
+function keepsPlacements(source, output, placeholder) {
+  var before = readPlacements(source, placeholder);
+  var after = before && readPlacements(output, placeholder);
+  if (!after) {
+    return false;
+  }
+  var placements = Object.create(null);
+  before.forEach(function(placement) {
+    placements[placement.text] = placement;
+  });
+  var last = -1;
+  return after.every(function(placement) {
+    var original = placements[placement.text];
+    if (!original || original.index < last || original.context !== placement.context) {
+      return false;
+    }
+    last = original.index;
+    delete placements[placement.text];
+    return true;
+  });
+}
+
 var specialContentTags = createMapFromString('script,style');
 
 function createSortFns(value, options, uidIgnore, uidAttr) {
@@ -1113,6 +1180,8 @@ function createSortFns(value, options, uidIgnore, uidAttr) {
   function scan(input) {
     var currentTag, currentType;
     new HTMLParser(input, {
+      // What is kept as written may be template code that doesn't parse
+      continueOnParseError: true,
       start: function(tag, attrs) {
         if (attrChains) {
           if (!attrChains[tag]) {
@@ -1144,10 +1213,15 @@ function createSortFns(value, options, uidIgnore, uidAttr) {
   }
 
   var log = options.log;
+  var continueOnParseError = options.continueOnParseError;
   options.log = identity;
   options.sortAttributes = false;
   options.sortClassName = false;
+  // Placeholders hide what template code holds, which the main pass reads where markup it spans
+  // doesn't parse, so that only it can tell whether the input does
+  options.continueOnParseError = true;
   scan(minify(value, options));
+  options.continueOnParseError = continueOnParseError;
   options.log = log;
   if (attrChains) {
     var attrSorters = Object.create(null);
@@ -1284,11 +1358,19 @@ function minify(value, options, partialMarkup) {
         // Unless enabled, `minifyJS` stays `identity` for event handlers to be left as written
         if (options.minifyJS && options.minifyJS !== identity) {
           options.minifyJS = (function(fn) {
+            var placeholder = new RegExp(uidAttr + '[0-9]+' + uidAttr, 'g');
             return function(text, type) {
-              return fn(replaceWithSpaceBefore(text, uidPattern, function(match, prefix, index) {
+              var source = replaceWithSpaceBefore(text, uidPattern, function(match, prefix, index) {
                 var chunks = ignoredCustomMarkupChunks[+index];
                 return chunks[1] + uidAttr + index + uidAttr + chunks[2];
-              }), type);
+              });
+              var minified = fn(source, type);
+              if (typeof minified === 'string' && minified !== source && source.indexOf(uidAttr) !== -1 &&
+                  !keepsPlacements(source, minified, placeholder)) {
+                options.log('Keeping JavaScript as written, as minifying could move a custom fragment into another context');
+                return text;
+              }
+              return minified;
             };
           })(options.minifyJS);
         }
@@ -1351,6 +1433,28 @@ function minify(value, options, partialMarkup) {
     if (uidIgnore) {
       str = str.replace(new RegExp('<!--' + uidIgnore + '([0-9]+)-->', 'g'), function(match, index) {
         return ignoredMarkupChunks[+index];
+      });
+    }
+    return str;
+  }
+
+  var reFragmentWritten = uidAttr && new RegExp('\\t?' + uidAttr + '([0-9]+)' + uidAttr + '\\t?', 'g');
+  var reIgnoreWritten = uidIgnore && new RegExp('<!--' + uidIgnore + '([0-9]+)-->', 'g');
+
+  // put back what placeholders stand for as written, `htmlmin:ignore` blocks with the comments
+  // around them (which the output, like `toSource`, leaves out), for markup to be read as browsers
+  // read it
+  function toWritten(str) {
+    if (reFragmentWritten && str.indexOf(uidAttr) !== -1) {
+      str = str.replace(reFragmentWritten, function(match, index) {
+        var chunks = ignoredCustomMarkupChunks[+index];
+        return chunks ? chunks[0] : match;
+      });
+    }
+    if (reIgnoreWritten && str.indexOf(uidIgnore) !== -1) {
+      str = str.replace(reIgnoreWritten, function(match, index) {
+        var chunk = ignoredMarkupChunks[+index];
+        return typeof chunk === 'string' ? '<!-- htmlmin:ignore -->' + chunk + '<!-- htmlmin:ignore -->' : match;
       });
     }
     return str;
@@ -1455,13 +1559,21 @@ function minify(value, options, partialMarkup) {
     customAttrAssign: options.customAttrAssign,
     customAttrSurround: options.customAttrSurround,
     html5: options.html5,
+    toSource: toWritten,
 
-    start: function(tag, attrs, unary, unarySlash, autoGenerated) {
+    // `written`: All between name and end of a tag to be kept as written, as browsers read it
+    // otherwise (with its slash, if any)
+    start: function(tag, attrs, unary, unarySlash, autoGenerated, written) {
       if (tag.toLowerCase() === 'svg') {
         options = Object.create(options);
         options.caseSensitive = true;
         options.keepClosingSlash = true;
         options.name = identity;
+      }
+      var keepsWritten = typeof written === 'string';
+      if (keepsWritten) {
+        // Without an assignment, as one attribute that stands for all of them
+        attrs = [{ name: written, customAssign: '', customOpen: '', customClose: '', quote: '' }];
       }
       tag = options.name(tag);
       currentTag = tag;
@@ -1516,29 +1628,35 @@ function minify(value, options, partialMarkup) {
       }
 
       var openTag = '<' + tag;
-      var hasUnarySlash = unarySlash && options.keepClosingSlash;
+      // What is written includes the slash
+      var hasUnarySlash = !keepsWritten && unarySlash && options.keepClosingSlash;
 
       buffer.push(openTag);
 
-      if (options.sortAttributes) {
-        options.sortAttributes(tag, attrs);
+      if (keepsWritten) {
+        buffer.push(written);
       }
-
-      var parts = [];
-      for (var i = attrs.length, isLast = true; --i >= 0;) {
-        var normalized = normalizeAttr(attrs[i], attrs, tag, options, markers, toSource);
-        if (normalized) {
-          parts.unshift(buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr));
-          isLast = false;
+      else {
+        if (options.sortAttributes) {
+          options.sortAttributes(tag, attrs);
         }
-      }
-      if (parts.length > 0) {
-        buffer.push(' ');
-        buffer.push.apply(buffer, parts);
-      }
-      // start tag must never be omitted if it has any attributes
-      else if (optional && optionalStartTags(tag)) {
-        optionalStartTag = tag;
+
+        var parts = [];
+        for (var i = attrs.length, isLast = true; --i >= 0;) {
+          var normalized = normalizeAttr(attrs[i], attrs, tag, options, markers, toSource);
+          if (normalized) {
+            parts.unshift(buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr, toWritten));
+            isLast = false;
+          }
+        }
+        if (parts.length > 0) {
+          buffer.push(' ');
+          buffer.push.apply(buffer, parts);
+        }
+        // start tag must never be omitted if it has any attributes
+        else if (optional && optionalStartTags(tag)) {
+          optionalStartTag = tag;
+        }
       }
 
       buffer.push(buffer.pop() + (hasUnarySlash ? '/' : '') + '>');
@@ -1674,7 +1792,7 @@ function minify(value, options, partialMarkup) {
         }
       }
       if (options.processScripts && specialContentTags(currentTag)) {
-        text = processScript(text, options, currentTag, currentAttrs, fallbackDepth > 0);
+        text = processScript(text, options, currentTag, currentAttrs, fallbackDepth > 0, toWritten);
       }
       if (isExecutableScript(currentTag, currentAttrs)) {
         var minifiedJS = options.minifyJS(text);

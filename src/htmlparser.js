@@ -65,10 +65,16 @@ var singleAttrIdentifier = /([^\s"'<>/=]+)/,
 var RE_END_TAG_START = /^<\/[a-zA-Z]/;
 // …or of a tag, comment, or doctype
 var RE_MARKUP_START = /^<(?:\/?[a-zA-Z]|!)/;
+// …or of a tag
+var RE_TAG_START = /^<\/?[a-zA-Z]/;
 // What browsers read as a bogus comment, up to the next `>`: `<!` without a comment or doctype,
 // and an end tag without a letter for a name
 var RE_BOGUS_COMMENT = /^<!(?!--|\[|doctype)/i;
 var RE_BOGUS_END_TAG = /^<\/[^a-zA-Z]/;
+// Markup past the start of the input
+var RE_MARKUP_WITHIN = /<[a-zA-Z!?/]/;
+// An `htmlmin:ignore` comment after a `=`, without which a quote that follows would open a value
+var RE_ASSIGN_IGNORE = /=\s*<!-- htmlmin:ignore -->/;
 
 var RE_TAG_NAME_END = /[ \t\n\f\r/>]/,
     RE_TAG_SPACE = /[ \t\n\f\r]/,
@@ -151,6 +157,23 @@ function findRawTextEnd(text, tag) {
   return null;
 }
 
+// Where browsers end the comment at `start` (`<!--`), or -1 where the input ends within it
+function findCommentEnd(html, start) {
+  var from = start + 4;
+  if (html.charAt(from) === '>') {
+    return from + 1;
+  }
+  if (html.slice(from, from + 2) === '->') {
+    return from + 2;
+  }
+  var dashes = html.indexOf('-->', from);
+  var bang = html.indexOf('--!>', from);
+  if (bang !== -1 && (dashes === -1 || bang < dashes)) {
+    return bang + 4;
+  }
+  return dashes === -1 ? -1 : dashes + 3;
+}
+
 var IS_REGEX_CAPTURING_BROKEN = false;
 'x'.replace(/x(.)?/g, function(m, g) {
   IS_REGEX_CAPTURING_BROKEN = g === '';
@@ -175,6 +198,10 @@ var special = makeMap('script,style');
 // Elements whose content browsers read as raw text (`noscript` where scripting is enabled),
 // which ends at the first end tag of that name, even within an attribute value, comment or script
 var fallback = makeMap('noembed,noframes,noscript');
+
+// Elements whose content browsers read as text up to their end tag, while the parser reads it as
+// markup (`script` and `style` it reads as text, too)
+var textContentTags = makeMap('iframe,noembed,noframes,noscript,textarea,title,xmp');
 
 // HTML5 tags https://html.spec.whatwg.org/multipage/indices.html#elements-3
 // Phrasing Content https://html.spec.whatwg.org/multipage/dom.html#phrasing-content
@@ -218,6 +245,12 @@ function HTMLParser(html, handler) {
   // Where browsers end the `noscript`, `noframes` or `noembed` element last entered: at the
   // first end tag of that name, also within comments or raw text (-1 before the first)
   var fallbackEnd = -1, fallbackTag = '';
+  // Puts back what custom fragment and `htmlmin:ignore` placeholders stand for, as written (only
+  // where the rest of the input can be kept as written)
+  var toSource = handler.rest && handler.toSource;
+  // Up to where the content of `textContentTags` elements of each name holds no placeholder that
+  // hides their end tag (see `hidesTextEnd`)
+  var textEndsChecked = Object.create(null);
   while (html) {
     last = html;
     pos = fullLength - html.length;
@@ -238,6 +271,12 @@ function HTMLParser(html, handler) {
             if (keepsRest(pos + commentEnd + 3)) {
               continue;
             }
+            // Without the `<`, as a comment may be a placeholder itself
+            var commentSource = sourceOf(html.slice(1, commentEnd + 3));
+            if (commentSource !== null && findCommentEnd('<' + commentSource, 0) !== commentSource.length + 1) {
+              keepsApart();
+              continue;
+            }
             if (handler.comment) {
               handler.comment(html.substring(4, commentEnd));
             }
@@ -253,6 +292,10 @@ function HTMLParser(html, handler) {
 
           if (conditionalEnd >= 0) {
             if (keepsRest(pos + conditionalEnd + 2)) {
+              continue;
+            }
+            // Browsers end it at the first `>`, which a placeholder may hide
+            if (hidesBracket(conditionalEnd + 2)) {
               continue;
             }
             if (handler.comment) {
@@ -296,9 +339,19 @@ function HTMLParser(html, handler) {
         // Start tag:
         var startTagMatch = parseStartTag(html);
         if (startTagMatch) {
+          if (keepsApartTag(startTagMatch)) {
+            continue;
+          }
           html = startTagMatch.rest;
           handleStartTag(startTagMatch);
           prevTag = startTagMatch.tagName.toLowerCase();
+          // Content browsers read as text ends at an end tag, which a placeholder may hide
+          hidesTextEnd(prevTag);
+          continue;
+        }
+        // A tag that can't be read may end elsewhere in the source (which, with
+        // `continueOnParseError`, is kept as written anyway)
+        if (!handler.continueOnParseError && hidesTagEnd()) {
           continue;
         }
 
@@ -310,7 +363,7 @@ function HTMLParser(html, handler) {
             if (bogusEnd === -1) {
               bogusEnd = html.length;
             }
-            if (keepsRest(pos + bogusEnd + 1)) {
+            if (keepsRest(pos + bogusEnd + 1) || hidesBracket(bogusEnd + 1)) {
               continue;
             }
             // Browsers drop `</>`
@@ -390,6 +443,15 @@ function HTMLParser(html, handler) {
         keepRest();
         continue;
       }
+      // A placeholder may hide the end tag browsers end the element at
+      var rawSource = sourceOf(rawText ? html.slice(0, rawText.length) : html);
+      if (rawSource !== null) {
+        var sourceEnd = findRawTextEnd(rawSource, stackedTag);
+        if (rawText ? !sourceEnd || sourceEnd.length !== rawSource.length : sourceEnd) {
+          keepsApart();
+          continue;
+        }
+      }
 
       if (rawText) {
         var rawContent = rawText.content;
@@ -445,15 +507,125 @@ function HTMLParser(html, handler) {
     return true;
   }
 
-  // Hand the rest of the input on as written
-  function keepRest() {
+  // Hand the rest of the input (or `rest`, its source) on as written
+  function keepRest(rest) {
+    if (typeof rest !== 'string') {
+      rest = html;
+    }
+    // Without an `htmlmin:ignore` comment after a `=`, a quote that follows would open a value
+    var source = sourceOf(rest);
+    if (source !== null && RE_ASSIGN_IGNORE.test(source)) {
+      rest = source;
+    }
     if (handler.rest) {
-      handler.rest(html);
+      handler.rest(rest);
     }
     html = '';
     // Without end tags for what is open
     truncateStack(0);
     lastTag = '';
+  }
+
+  // The source of text that holds placeholders, or `null` where it holds none
+  function sourceOf(text) {
+    if (!toSource) {
+      return null;
+    }
+    var source = toSource(text);
+    return source === text ? null : source;
+  }
+
+  // A custom fragment or `htmlmin:ignore` block may start in one value and end in another (as
+  // when untrusted text holds the delimiters), so that browsers read the markup after it
+  // differently than the parser does, and only the source is safe to write
+  function keepsApart() {
+    if (handler.warn) {
+      var position = getLineColumn(fullLength - html.length);
+      handler.warn('Kept everything from line ' + position.line + ', column ' + position.column + ' as written, as a custom fragment or `htmlmin:ignore` block there spans other markup');
+    }
+    var source = sourceOf(html);
+    keepRest(source === null ? html : source);
+    return true;
+  }
+
+  // Whether a placeholder hides the `>` browsers end the markup of `length` at, which only
+  // ends at the first one
+  function hidesBracket(length) {
+    var source = sourceOf(html.slice(0, length));
+    return source !== null && source.indexOf('>') !== source.length - 1 && keepsApart();
+  }
+
+  // Whether a placeholder in a value stands for text with the quote that ends the value, or, as
+  // quoting the value could then end it early, with any quote where the value is unquoted
+  function holdsOwnQuote(attr) {
+    for (var i = 1; i < attr.length; i++) {
+      var value = attr[i];
+      var source = value ? sourceOf(value) : null;
+      if (source === null) {
+        continue;
+      }
+      var before = attr[0].slice(0, attr[0].lastIndexOf(value));
+      var end = before.length;
+      while (end > 0 && RE_TAG_SPACE.test(before.charAt(end - 1))) {
+        end--;
+      }
+      var quote = before.charAt(end - 1);
+      if (quote === '"' || quote === '\'' ? source.indexOf(quote) !== -1 : quote === '=' && /["']/.test(source)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // For a start tag, which stays as written where a placeholder only spans parts of it, while
+  // the rest of the input does where the tag ends early in the source, with markup after that
+  function keepsApartTag(match) {
+    if (!toSource || !match.attrs.some(holdsOwnQuote)) {
+      return false;
+    }
+    var end = fullLength - match.rest.length;
+    var source = toSource(fullHtml.slice(pos, end));
+    // Skipping the first letter of the name, as it would the slash of an end tag
+    var close = findTagTextEnd(source, 0);
+    if (close === -1 || RE_MARKUP_WITHIN.test(source.slice(close + 1))) {
+      return keepsApart();
+    }
+    // All that stands between the name and the end of the tag
+    match.written = fullHtml.slice(pos + 1 + match.tagName.length, end - 1);
+    return false;
+  }
+
+  // Whether a placeholder in the content of the element just started, which browsers read as
+  // text up to its end tag, hides the end tag they go by, which keeps the rest as written
+  function hidesTextEnd(tagName) {
+    var tag = tagName.toLowerCase();
+    var start = fullLength - html.length;
+    if (!toSource || !textContentTags(tag) || start <= textEndsChecked[tag]) {
+      return false;
+    }
+    var pattern = new RegExp('</' + tag + '[\\t\\n\\f\\r />]', 'gi');
+    pattern.lastIndex = start;
+    var match = pattern.exec(fullHtml);
+    var end = match ? match.index : fullLength;
+    textEndsChecked[tag] = end;
+    var source = sourceOf(fullHtml.slice(start, end));
+    if (source === null || source.search(new RegExp('</' + tag + '[\\t\\n\\f\\r />]', 'i')) === -1) {
+      return false;
+    }
+    return keepsApart();
+  }
+
+  // Whether a placeholder hides the end the tag that can't be read here has in the source, which
+  // keeps the rest as written
+  function hidesTagEnd() {
+    var source = RE_TAG_START.test(html) ? sourceOf(html) : null;
+    var close = source === null ? -1 : findTagTextEnd(source, 0);
+    return close !== -1 && html.slice(0, close + 1) !== source.slice(0, close + 1) && keepsApart();
+  }
+
+  // Whether a start tag here is foreign content, where a slash closes any element
+  function inForeignContent() {
+    return findTag('svg') !== -1 || findTag('math') !== -1;
   }
 
   function warnUnclosed(index) {
@@ -560,7 +732,9 @@ function HTMLParser(html, handler) {
     }
 
     // Browsers ignore the slash of `<noscript/>` and the like, and read what follows as content
-    var unary = empty(tagName) || tagName === 'html' && lastTag === 'head' || !!unarySlash && !fallback(tagName);
+    // (as they do that of any but a foreign element, which a tag kept as written keeps)
+    var unary = empty(tagName) || tagName === 'html' && lastTag === 'head' || !!unarySlash && !fallback(tagName) &&
+      (typeof match.written !== 'string' || inForeignContent());
 
     var attrs = match.attrs.map(function(args) {
       var name, value, customOpen, customClose, customAssign, quote;
@@ -630,7 +804,8 @@ function HTMLParser(html, handler) {
     }
 
     if (handler.start) {
-      handler.start(tagName, attrs, unary, unarySlash);
+      // `written` is all that stands between name and end of a tag that is to be kept as written
+      handler.start(tagName, attrs, unary, unarySlash, false, match.written);
     }
   }
 
